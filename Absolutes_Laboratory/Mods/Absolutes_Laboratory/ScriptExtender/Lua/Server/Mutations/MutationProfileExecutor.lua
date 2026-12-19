@@ -589,23 +589,25 @@ end
 ---@param currentLevel string
 ---@return boolean
 function MutationProfileExecutor:isEntityEligible(entity, currentLevel)
+    local entityId = entity.Uuid.EntityUuid
+
     return entity.ServerCharacter
         and entity.Health.Hp > 0
         and entity.ServerCharacter.Level == currentLevel
         and (
-            (Osi.IsPartyMember(entity.Uuid.EntityUuid, 0) == 0 or Osi.IsPartyFollower(entity.Uuid.EntityUuid) == 1)
+            (Osi.IsPartyMember(entityId, 0) == 0 or Osi.IsPartyFollower(entityId) == 1)
             and entity.CampPresence == nil
         )
-        and (Osi.CanJoinCombat(entity.Uuid.EntityUuid) == 1
+        and (Osi.CanJoinCombat(entityId) == 1
             -- https://bg3.norbyte.dev/search?id=04a90774-cd81-4173-8918-1c0f7dc8ec2a - BLOCK_BOSS_DISTURBANCES - Bosses often aren't flagged as being able to fight, this seems like a good way to cover em
-            or Osi.IsTagged(entity.Uuid.EntityUuid, "04a90774-cd81-4173-8918-1c0f7dc8ec2a") == 1
+            or Osi.IsTagged(entityId, "04a90774-cd81-4173-8918-1c0f7dc8ec2a") == 1
             -- For the rest, like needle blights, this seems to be a good catch-all for scripted ambush entities
-            or Osi.HasPassive(entity.Uuid.EntityUuid, "Surprise_Immunity") == 1
+            or Osi.HasPassive(entityId, "Surprise_Immunity") == 1
             -- For the rest of the rest
-            or Osi.HasActiveStatus(entity.Uuid.EntityUuid, "AMBUSHING") == 1
+            or Osi.HasActiveStatus(entityId, "AMBUSHING") == 1
         )
         -- Entities that are unconcious become un-unconcious when their health changes at all, can't risk mutating them. Isn't just the health mutator, _anything_ that changes health at all qualifies
-        and (Osi.HasActiveStatusWithGroup(entity.Uuid.EntityUuid, "SG_Unconscious") == 0 or entity.Health.Hp > 1)
+        and (Osi.HasActiveStatusWithGroup(entityId, "SG_Unconscious") == 0 or entity.Health.Hp > 1)
         or false
 end
 
@@ -770,10 +772,27 @@ end)
 Ext.Osiris.RegisterListener("CharacterJoinedParty", 1, "after", function(character)
     ---@type EntityHandle
     local charEntity = Ext.Entity.Get(character)
-    if charEntity.Vars[ABSOLUTES_LABORATORY_MUTATIONS_VAR_NAME] and Osi.IsSummon(character) == 0 then
-        Logger:BasicInfo("%s_%s joined the party, undoing the Mutations that were applied.", EntityRecorder:GetEntityName(charEntity), charEntity.Uuid.EntityUuid)
-        MutatorInterface:undoMutator(charEntity, charEntity.Vars[ABSOLUTES_LABORATORY_MUTATIONS_VAR_NAME], nil, true)
+    -- Summons are skipped (upstream dropped this check): a full targeted pass per summon/familiar cast is pure overhead,
+    -- and summons were never eligible anyway
+    if not charEntity or Osi.IsSummon(character) == 1 then
+        return
     end
+
+    if ConfigurationStructure.config.mutations.settings.profileExecution.applyTrigger == "Off" then
+        -- "Off" means no automatic passes - just drop the enemy-side Mutations like before 1.13.5
+        if charEntity.Vars[ABSOLUTES_LABORATORY_MUTATIONS_VAR_NAME] then
+            Logger:BasicInfo("%s_%s joined the party, undoing the Mutations that were applied.", EntityRecorder:GetEntityName(charEntity), charEntity.Uuid.EntityUuid)
+            MutatorInterface:undoMutator(charEntity, charEntity.Vars[ABSOLUTES_LABORATORY_MUTATIONS_VAR_NAME], nil, true)
+        end
+        return
+    end
+
+    -- From upstream 1.13.5: re-run the profile against them instead of only undoing. The pass undoes their existing
+    -- Mutations, and Party Followers then get just the Mutations that target them via the IsPartyFollower selector.
+    -- Full party members are ineligible, so for them this is still just an undo.
+    Logger:BasicInfo("%s_%s joined the party, running the profile against them to see if they should be mutated.", EntityRecorder:GetEntityName(charEntity),
+        charEntity.Uuid.EntityUuid)
+    MutationProfileExecutor:ExecuteProfile(true, nil, character)
 end)
 
 -- Catches any entity that enters combat without having been mutated yet - normally just stragglers that
@@ -802,6 +821,16 @@ local playerInvolvedCombats = {}
 local entitiesEnteringCombatByGuid = {}
 ---@type {[Guid]: integer}
 local combatTimersByGuid = {}
+-- 2026-12-04 fix: entities skipped because their combat didn't involve the player (yet) -> the combat they were
+-- skipped in. BG3 often starts a scripted fight before the party is in it (the Grove raid: Wyll, the tieflings and
+-- Aradin's group vs the goblins, during the cutscene) and pulls the party in afterwards. Those entities never fire
+-- EnteredCombat again, so without this they stayed unmutated for the whole fight (Wyll lost his "Wyll" mutation).
+---@type {[Guid]: Guid}
+local skippedCombatEntities = {}
+local skippedRecheckTimer = nil
+-- combats the party was seen entering this session, or already swept after a load (see sweepLoadedCombat)
+---@type {[Guid]: boolean}
+local sweptCombats = {}
 
 -- Combat pausing while a combat-triggered Apply runs.
 --
@@ -904,9 +933,68 @@ Ext.Osiris.RegisterListener("CombatResumed", 1, "after", function(combatGuid)
     combatsPausedExternally[combatGuid] = nil
 end)
 
+-- The combats the party is in right now: every combat flagged as player-involved, plus whatever combat the host is
+-- in (covers fights that were merged into the party's without the party re-entering them).
+local function currentPartyCombats()
+    local combats = {}
+    for guid in pairs(playerInvolvedCombats) do
+        combats[guid] = true
+    end
+    local ok, hostCombat = pcall(Osi.CombatGetGuidFor, Osi.GetHostCharacter())
+    if ok and hostCombat and hostCombat ~= "" then
+        combats[hostCombat] = true
+    end
+    return combats
+end
+
+-- Mutate every skipped entity (or just `onlyEntity`) that is now fighting in a combat the party is part of.
+---@param onlyEntity Guid?
+local function applySkippedNowInvolved(onlyEntity)
+    if next(skippedCombatEntities) == nil then return end
+    if ConfigurationStructure.config.mutations.settings.profileExecution.applyTrigger == "Off" then return end
+
+    local partyCombats = currentPartyCombats()
+    ---@type {[Guid]: Guid[]}
+    local byCombat = {}
+    for entityId in pairs(skippedCombatEntities) do
+        if onlyEntity == nil or entityId == onlyEntity then
+            local entity = Ext.Entity.Get(entityId)
+            local okDead, dead = pcall(Osi.IsDead, entityId)
+            if not entity or (okDead and dead == 1) or entity.Vars[ABSOLUTES_LABORATORY_MUTATIONS_VAR_NAME] then
+                -- gone, dead, or mutated some other way in the meantime
+                skippedCombatEntities[entityId] = nil
+            else
+                local okCombat, nowIn = pcall(Osi.CombatGetGuidFor, entityId)
+                if okCombat and nowIn and nowIn ~= "" and partyCombats[nowIn] then
+                    skippedCombatEntities[entityId] = nil
+                    byCombat[nowIn] = byCombat[nowIn] or {}
+                    table.insert(byCombat[nowIn], entityId)
+                end
+            end
+        end
+    end
+
+    for combatGuid, entities in pairs(byCombat) do
+        Logger:BasicInfo("The party joined combat %s after it started - executing profile for the entities skipped earlier: %s", combatGuid, entities)
+        MutationProfileExecutor:ExecuteProfile(false, pauseCombatForApply(combatGuid), table.unpack(entities))
+    end
+end
+
 Ext.Osiris.RegisterListener("EnteredCombat", 2, "before", function(entityId, combatGuid)
     if entityId == Osi.GetHostCharacter() or Osi.IsPartyMember(entityId, 0) == 1 then
         playerInvolvedCombats[combatGuid] = true
+        sweptCombats[combatGuid] = true -- seen live: the normal paths mutate this fight, no load sweep needed
+        -- the party just joined a fight: anyone skipped earlier who is in it now gets mutated (after the normal
+        -- 300 ms batch, so both don't run at once)
+        if next(skippedCombatEntities) ~= nil then
+            if skippedRecheckTimer then
+                Ext.Timer.Cancel(skippedRecheckTimer)
+            end
+            skippedRecheckTimer = Ext.Timer.WaitFor(400, function()
+                skippedRecheckTimer = nil
+                applySkippedNowInvolved()
+            end)
+        end
     end
 
     ---@type EntityHandle
@@ -922,6 +1010,7 @@ Ext.Osiris.RegisterListener("EnteredCombat", 2, "before", function(entityId, com
     then
         entitiesEnteringCombatByGuid[combatGuid] = entitiesEnteringCombatByGuid[combatGuid] or {}
         table.insert(entitiesEnteringCombatByGuid[combatGuid], entityId)
+        skippedCombatEntities[entityId] = nil -- queued normally now
 
         if combatTimersByGuid[combatGuid] then
             Ext.Timer.Cancel(combatTimersByGuid[combatGuid])
@@ -932,7 +1021,10 @@ Ext.Osiris.RegisterListener("EnteredCombat", 2, "before", function(entityId, com
             combatTimersByGuid[combatGuid] = nil
 
             if not playerInvolvedCombats[combatGuid] then
-                Logger:BasicDebug("Combat %s doesn't involve the player - skipping the Mutation Apply for entities: %s", combatGuid, entities)
+                Logger:BasicDebug("Combat %s doesn't involve the player - skipping the Mutation Apply for entities: %s (they are mutated if the party joins this fight)", combatGuid, entities)
+                for _, skipped in ipairs(entities) do
+                    skippedCombatEntities[skipped] = combatGuid
+                end
                 return
             end
 
@@ -947,6 +1039,7 @@ end)
 -- sitting unused in memory, since a Combat guid is never reused, so it can't cause a wrong match later.
 Ext.Osiris.RegisterListener("CombatEnded", 1, "after", function(combatGuid)
     playerInvolvedCombats[combatGuid] = nil
+    sweptCombats[combatGuid] = nil
     entitiesEnteringCombatByGuid[combatGuid] = nil
     if combatTimersByGuid[combatGuid] then
         Ext.Timer.Cancel(combatTimersByGuid[combatGuid])
@@ -958,6 +1051,72 @@ Ext.Osiris.RegisterListener("CombatEnded", 1, "after", function(combatGuid)
     end
     combatPauseHolds[combatGuid] = nil
     combatsPausedExternally[combatGuid] = nil
+    -- forget skipped entities from this fight unless they are still fighting somewhere (merged into another combat)
+    for entityId, skippedIn in pairs(skippedCombatEntities) do
+        if skippedIn == combatGuid then
+            local ok, inCombat = pcall(Osi.IsInCombat, entityId)
+            if not (ok and inCombat == 1) then
+                skippedCombatEntities[entityId] = nil
+            end
+        end
+    end
+end)
+
+-- Safety net for merged fights: a skipped entity whose turn comes up while it is fighting alongside the party is
+-- mutated right then (combat pauses briefly, same as any combat-triggered Apply).
+-- 2026-12-04 fix, part 2: a save loaded in the middle of a fight. Everyone in that fight entered combat before the
+-- save was made, so EnteredCombat never fires for them again and Combat Only never mutated them (Wyll, reloaded
+-- during the Grove raid, again without his "Wyll" mutation). The first time a party fight is seen this session
+-- (right after the level loads, or at its first turn), everyone fighting in it who isn't mutated yet is mutated.
+-- (sweptCombats is declared next to skippedCombatEntities; fights the party enters live are marked there.)
+
+---@param combatGuid Guid?
+local function sweepLoadedCombat(combatGuid)
+    if not combatGuid or combatGuid == "" or sweptCombats[combatGuid] then return end
+    if ConfigurationStructure.config.mutations.settings.profileExecution.applyTrigger ~= "CombatOnly" then return end
+    if not currentPartyCombats()[combatGuid] then return end -- not the party's fight (yet): the normal paths cover it
+    sweptCombats[combatGuid] = true
+
+    local okRows, rows = pcall(function() return Osi.DB_Is_InCombat:Get(nil, combatGuid) end)
+    if not okRows or type(rows) ~= "table" then return end
+    local hostEntity = Ext.Entity.Get(Osi.GetHostCharacter())
+    local currentLevel = hostEntity and hostEntity.ServerCharacter and hostEntity.ServerCharacter.Level
+    local found = false
+    for _, row in ipairs(rows) do
+        local entityId = row[1]
+        local entity = entityId and Ext.Entity.Get(entityId)
+        local okSummon, summon = pcall(Osi.IsSummon, entityId)
+        if entity
+            and not entity.Vars[ABSOLUTES_LABORATORY_MUTATIONS_VAR_NAME]
+            and not (okSummon and summon == 1)
+            and not skippedCombatEntities[entityId]
+            and MutationProfileExecutor:isEntityEligible(entity, currentLevel)
+        then
+            skippedCombatEntities[entityId] = combatGuid
+            found = true
+        end
+    end
+    if found then
+        Logger:BasicInfo("Combat %s was already running when the save was loaded - mutating its unmutated combatants", combatGuid)
+        applySkippedNowInvolved()
+    end
+end
+
+Ext.Osiris.RegisterListener("LevelGameplayStarted", 2, "after", function(_, _)
+    Ext.Timer.WaitFor(1000, function()
+        local ok, hostCombat = pcall(Osi.CombatGetGuidFor, Osi.GetHostCharacter())
+        if ok then sweepLoadedCombat(hostCombat) end
+    end)
+end)
+
+Ext.Osiris.RegisterListener("TurnStarted", 1, "before", function(entityId)
+    local ok, combatGuid = pcall(Osi.CombatGetGuidFor, entityId)
+    if ok and combatGuid and combatGuid ~= "" and not sweptCombats[combatGuid] then
+        sweepLoadedCombat(combatGuid)
+    end
+    if skippedCombatEntities[entityId] then
+        applySkippedNowInvolved(entityId)
+    end
 end)
 
 Ext.RegisterConsoleCommand("Lab_FullMutationReset", function(cmd, ...)

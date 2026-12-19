@@ -1878,7 +1878,11 @@ if Ext.IsServer() then
 			end
 
 			entityVar.appliedMutators[self.name].appliedLists = appliedSpellListsForEntityVar
-		else
+		-- From upstream 1.13.7: only wipe the record when no Loose Spells were applied either - otherwise an entity that
+		-- only got Loose Spells lost the record of them, so they couldn't be undone and stacked up over save/loads.
+		-- Upstream wrote `not looseSpells`, but looseSpells is always a table (so that never fires at all); `next` keeps
+		-- the cleanup for entities this mutator genuinely did nothing to.
+		elseif not next(looseSpells) then
 			entityVar.appliedMutators[self.name] = nil
 			entityVar.originalValues[self.name] = nil
 			entityVar.appliedMutatorsPath[self.name] = nil
@@ -2016,6 +2020,12 @@ end
 ---@return {[string]: MazzleDocsContentItem}
 function SpellListMutator:generateChangelog()
 	return {
+		["1.13.7"] = {
+			type = "Bullet",
+			text = {
+				"Fix mutations with loose spells but no groups getting queued up inappropriately over consecutive save/loads.",
+			}
+		},
 		["1.13.2"] = {
 			type = "Bullet",
 			text = {
